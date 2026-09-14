@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../adapter/lora.dart';
 import '../batch/batch.dart';
 import '../chat/chat_template.dart';
 import '../context/context.dart';
@@ -125,6 +126,7 @@ class _WorkerState {
   final String? modelTemplate;
   final MultimodalContext? multimodal;
   final Map<int, LlamaSession> sessions = <int, LlamaSession>{};
+  final Map<int, LlamaLora> loras = <int, LlamaLora>{};
   final Set<int> cancelledRequests = <int>{};
   int? inFlightGenerateId;
 }
@@ -198,6 +200,15 @@ Future<void> _dispatch(
 
       case LoadSessionStateCommand():
         _runLoadSessionState(cmd, state, reply);
+
+      case LoadLoraCommand():
+        _runLoadLora(cmd, state, reply);
+
+      case UnloadLoraCommand():
+        _runUnloadLora(cmd, state, reply);
+
+      case SetLoraAdaptersCommand():
+        _runSetLoraAdapters(cmd, state, reply);
 
       case CancelCommand():
       case ShutdownCommand():
@@ -492,6 +503,69 @@ void _runLoadSessionState(
       tokensCount: decoded.metadata.tokensCount,
       kvHead: decoded.metadata.kvHead,
     ));
+  } catch (e, st) {
+    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+  }
+}
+
+void _runLoadLora(
+  LoadLoraCommand cmd,
+  _WorkerState state,
+  SendPort reply,
+) {
+  if (state.loras.containsKey(cmd.loraId)) {
+    reply.send(EngineErrorResponse(
+      cmd.requestId,
+      'lora ${cmd.loraId} already loaded',
+    ));
+    return;
+  }
+  try {
+    state.loras[cmd.loraId] =
+        LlamaLora.load(model: state.model, path: cmd.path);
+    reply.send(EngineAckResponse(cmd.requestId));
+  } catch (e, st) {
+    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+  }
+}
+
+void _runUnloadLora(
+  UnloadLoraCommand cmd,
+  _WorkerState state,
+  SendPort reply,
+) {
+  final lora = state.loras.remove(cmd.loraId);
+  if (lora == null) {
+    reply.send(EngineErrorResponse(
+      cmd.requestId,
+      'no lora ${cmd.loraId}',
+    ));
+    return;
+  }
+  lora.dispose();
+  reply.send(EngineAckResponse(cmd.requestId));
+}
+
+void _runSetLoraAdapters(
+  SetLoraAdaptersCommand cmd,
+  _WorkerState state,
+  SendPort reply,
+) {
+  try {
+    final bindings = <LoraBinding>[];
+    for (final entry in cmd.bindings) {
+      final lora = state.loras[entry.loraId];
+      if (lora == null) {
+        reply.send(EngineErrorResponse(
+          cmd.requestId,
+          'no lora ${entry.loraId}',
+        ));
+        return;
+      }
+      bindings.add(LoraBinding(lora, scale: entry.scale));
+    }
+    state.context.setLoraAdapters(bindings);
+    reply.send(EngineAckResponse(cmd.requestId));
   } catch (e, st) {
     reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
   }
@@ -850,6 +924,17 @@ void _shutdown(
     } catch (_) {/* ignore */}
   }
   state.sessions.clear();
+  // Detach before freeing: freeing an adapter while applied to the context
+  // is undefined behavior in llama.cpp.
+  try {
+    state.context.clearLoraAdapters();
+  } catch (_) {/* ignore */}
+  for (final lora in state.loras.values) {
+    try {
+      lora.dispose();
+    } catch (_) {/* ignore */}
+  }
+  state.loras.clear();
   // We deliberately do NOT dispose the model or context here. With multiple
   // engines in a process, freeing one worker's model/context can crash the
   // other worker's outstanding operations because the backend is shared and

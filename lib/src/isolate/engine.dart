@@ -113,8 +113,10 @@ final class LlamaEngine {
   final Map<int, StreamController<GenerationEvent>> _streams =
       <int, StreamController<GenerationEvent>>{};
   final Set<int> _sessionIds = <int>{};
+  final Set<int> _loraIds = <int>{};
   int _nextRequestId = 1;
   int _nextSessionId = 1;
+  int _nextLoraId = 1;
   bool _disposed = false;
 
   LlamaEngine._(this._isolate, this._commandPort, this._responsePort);
@@ -341,6 +343,51 @@ final class LlamaEngine {
     ];
   }
 
+  /// Load a LoRA adapter `.gguf` from disk against this engine's model.
+  ///
+  /// Returns an id to pass into [setLoraAdapters]. One adapter can be
+  /// referenced by multiple [setLoraAdapters] calls; load it once and swap
+  /// it in and out by scale rather than reloading per turn.
+  Future<int> loadLora(String path) async {
+    _ensureAlive();
+    final loraId = _nextLoraId++;
+    await _request<EngineAckResponse>(
+      (id) => LoadLoraCommand(id, loraId: loraId, path: path),
+    );
+    _loraIds.add(loraId);
+    return loraId;
+  }
+
+  /// Detach [loraId] from the context (if active) and free it. Call this
+  /// only after no [setLoraAdapters] call still references it.
+  Future<void> unloadLora(int loraId) async {
+    _ensureAlive();
+    if (!_loraIds.contains(loraId)) return;
+    await _request<EngineAckResponse>(
+      (id) => UnloadLoraCommand(id, loraId: loraId),
+    );
+    _loraIds.remove(loraId);
+  }
+
+  /// Replace the engine's active LoRA stack with [bindings]. Pass an empty
+  /// list to clear all adapters. Applies to the whole shared context, so it
+  /// affects every session/generate call made after it returns until the
+  /// next [setLoraAdapters] call.
+  Future<void> setLoraAdapters(List<EngineLoraBinding> bindings) async {
+    _ensureAlive();
+    await _request<EngineAckResponse>(
+      (id) => SetLoraAdaptersCommand(
+        id,
+        bindings: [
+          for (final b in bindings) LoraStackEntry(b.loraId, scale: b.scale),
+        ],
+      ),
+    );
+  }
+
+  /// Detach every active LoRA adapter from the context.
+  Future<void> clearLoraAdapters() => setLoraAdapters(const []);
+
   /// Shut down the worker isolate. Cancels all in-flight streams.
   Future<void> dispose() async {
     if (_disposed) return;
@@ -549,6 +596,14 @@ final class LlamaEngine {
       throw const LlamaLibraryException('LlamaEngine has been disposed.');
     }
   }
+}
+
+/// One entry in an [LlamaEngine.setLoraAdapters] call: a loaded adapter (by
+/// the id [LlamaEngine.loadLora] returned) and the scale to apply it at.
+final class EngineLoraBinding {
+  final int loraId;
+  final double scale;
+  const EngineLoraBinding(this.loraId, {this.scale = 1.0});
 }
 
 /// A handle to a session running inside the engine worker isolate.
