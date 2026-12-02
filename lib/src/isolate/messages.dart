@@ -31,6 +31,10 @@ final class EngineBootstrap {
   final ContextParams contextParams;
   final MultimodalParams? multimodalParams;
 
+  /// Install an abort callback so cancelling a generate interrupts a
+  /// running `llama_decode` (see `LlamaEngine.spawn`'s `abortableDecode`).
+  final bool abortableDecode;
+
   const EngineBootstrap({
     required this.replyPort,
     required this.libraryPath,
@@ -39,6 +43,7 @@ final class EngineBootstrap {
     this.useProcessSymbols = false,
     this.backendDirectory,
     this.multimodalParams,
+    this.abortableDecode = false,
   });
 }
 
@@ -335,6 +340,12 @@ final class EngineReadyResponse extends EngineResponse {
   /// debug performance differences without parsing logs.
   final List<BackendDevice> devices;
 
+  /// Address of the worker's native abort slot (an `int64`), or 0 when the
+  /// engine wasn't spawned with `abortableDecode`. The main isolate writes
+  /// the id of a cancelled generate here; the worker's abort callback reads
+  /// it while `llama_decode` runs, when the worker can't receive messages.
+  final int abortTargetAddress;
+
   const EngineReadyResponse(
     super.requestId,
     this.commandPort, {
@@ -345,6 +356,7 @@ final class EngineReadyResponse extends EngineResponse {
     this.audioSampleRate = -1,
     this.canShift = true,
     this.devices = const <BackendDevice>[],
+    this.abortTargetAddress = 0,
   });
 }
 

@@ -200,6 +200,17 @@ final class Generator implements Finalizable {
       }
       final rc = lib.llama_decode(context.pointer, _batch.raw);
       if (rc != 0) {
+        if (rc == LlamaDecodeException.aborted) {
+          // llama.cpp rolled back only the interrupted micro-batch. Drop
+          // the chunks decoded before it too, so the KV cache matches the
+          // caller's view: this prompt is still entirely pending.
+          lib.llama_memory_seq_rm(
+            lib.llama_get_memory(context.pointer),
+            request.seqId,
+            request.startPos,
+            -1,
+          );
+        }
         throw LlamaDecodeException(
           rc,
           'prefill decode failed (chunk $i..${end - 1})',

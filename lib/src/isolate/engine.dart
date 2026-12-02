@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:isolate';
 
 import '../chat/chat_message.dart';
@@ -119,18 +120,30 @@ final class LlamaEngine {
   int _nextLoraId = 1;
   bool _disposed = false;
 
+  /// The worker's native abort slot, when spawned with `abortableDecode`.
+  /// Writing a generate's request id here makes its running decode stop.
+  Pointer<Int64>? _abortTarget;
+
   LlamaEngine._(this._isolate, this._commandPort, this._responsePort);
 
   /// Spawn a worker isolate that loads llama.cpp from a dylib path.
   ///
   /// For iOS / macOS apps where `llama.xcframework` was embedded via
   /// Xcode, use [spawnFromProcess] instead — no path is needed.
+  ///
+  /// With [abortableDecode], cancelling a generate stream also interrupts
+  /// the `llama_decode` call that is running, prompt prefill included,
+  /// instead of waiting for it to return. The abort check is a Dart
+  /// callback that llama.cpp's CPU backend calls on the decoding thread.
+  /// Leave it off for GPU backends (e.g. Metal), which may call it from
+  /// their own threads, where a Dart callback can't run.
   static Future<LlamaEngine> spawn({
     required String libraryPath,
     required ModelParams modelParams,
     required ContextParams contextParams,
     MultimodalParams? multimodalParams,
     String? backendDirectory,
+    bool abortableDecode = false,
   }) {
     return _spawnInternal(
       libraryPath: libraryPath,
@@ -139,6 +152,7 @@ final class LlamaEngine {
       modelParams: modelParams,
       contextParams: contextParams,
       multimodalParams: multimodalParams,
+      abortableDecode: abortableDecode,
     );
   }
 
@@ -149,6 +163,7 @@ final class LlamaEngine {
     required ModelParams modelParams,
     required ContextParams contextParams,
     MultimodalParams? multimodalParams,
+    bool abortableDecode = false,
   }) async {
     final responsePort = ReceivePort();
     final ready = Completer<EngineResponse>();
@@ -179,6 +194,7 @@ final class LlamaEngine {
         contextParams: contextParams,
         multimodalParams: multimodalParams,
         backendDirectory: backendDirectory,
+        abortableDecode: abortableDecode,
       ),
       errorsAreFatal: true,
       debugName: 'llama_cpp_dart.worker',
@@ -204,6 +220,10 @@ final class LlamaEngine {
     built._audioSampleRate = readyResponse.audioSampleRate;
     built._canShift = readyResponse.canShift;
     built._devices = readyResponse.devices;
+    if (readyResponse.abortTargetAddress != 0) {
+      built._abortTarget =
+          Pointer<Int64>.fromAddress(readyResponse.abortTargetAddress);
+    }
     built._responseSub = sub;
     engine = built;
     return built;
@@ -220,6 +240,7 @@ final class LlamaEngine {
     required ModelParams modelParams,
     required ContextParams contextParams,
     MultimodalParams? multimodalParams,
+    bool abortableDecode = false,
   }) async {
     return _spawnInternal(
       libraryPath: '<process>',
@@ -227,6 +248,7 @@ final class LlamaEngine {
       modelParams: modelParams,
       contextParams: contextParams,
       multimodalParams: multimodalParams,
+      abortableDecode: abortableDecode,
     );
   }
 
@@ -490,6 +512,9 @@ final class LlamaEngine {
       onCancel: () {
         if (sentCancel || _disposed) return;
         sentCancel = true;
+        // The worker can't read messages while it's inside llama_decode;
+        // its abort callback reads this slot instead.
+        _abortTarget?.value = id;
         _commandPort.send(
           CancelCommand(_nextRequestId++, targetRequestId: id),
         );
