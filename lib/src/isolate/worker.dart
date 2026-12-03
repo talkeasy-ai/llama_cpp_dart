@@ -5,6 +5,8 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
+
 import '../adapter/lora.dart';
 import '../batch/batch.dart';
 import '../chat/chat_template.dart';
@@ -24,6 +26,7 @@ import '../session/session.dart';
 import '../session/state_codec.dart';
 import '../tokenizer/tokenizer.dart';
 import '../tokenizer/utf8_accumulator.dart';
+import '../types/exceptions.dart';
 import 'messages.dart';
 
 /// Top-level entry point for the engine worker isolate.
@@ -73,6 +76,14 @@ Future<void> runEngineWorker(EngineBootstrap bootstrap) async {
     }
   }
 
+  // Abort slot (see EngineReadyResponse.abortTargetAddress). Never freed:
+  // the main isolate may write to it until the process exits, and it's
+  // 8 bytes.
+  Pointer<Int64>? abortTarget;
+  if (bootstrap.abortableDecode) {
+    abortTarget = calloc<Int64>()..value = -1;
+  }
+
   final modelTemplate = ChatTemplate.fromModel(model);
   reply.send(EngineReadyResponse(
     0,
@@ -84,6 +95,7 @@ Future<void> runEngineWorker(EngineBootstrap bootstrap) async {
     audioSampleRate: mtmd?.audioSampleRate ?? -1,
     canShift: context.canShift,
     devices: LlamaBackends.list(),
+    abortTargetAddress: abortTarget?.address ?? 0,
   ));
 
   final state = _WorkerState(
@@ -92,6 +104,7 @@ Future<void> runEngineWorker(EngineBootstrap bootstrap) async {
     modelTemplate: modelTemplate,
     multimodal: mtmd,
   );
+  if (abortTarget != null) _installAbortCallback(state, abortTarget);
   final completer = Completer<void>();
 
   commandRx.listen((dynamic msg) {
@@ -129,7 +142,33 @@ class _WorkerState {
   final Map<int, LlamaLora> loras = <int, LlamaLora>{};
   final Set<int> cancelledRequests = <int>{};
   int? inFlightGenerateId;
+  NativeCallable<ggml_abort_callbackFunction>? abortCallback;
 }
+
+/// Makes llama.cpp stop a running decode once the main isolate writes the
+/// in-flight generate's id into [abortTarget].
+///
+/// llama.cpp's CPU backend calls the callback between graph nodes, only on
+/// compute thread 0, which is the thread that called `llama_decode`: this
+/// isolate's thread. That is what makes an isolate-local Dart callback
+/// safe here. The decode then returns [LlamaDecodeException.aborted].
+void _installAbortCallback(_WorkerState state, Pointer<Int64> abortTarget) {
+  final callback = NativeCallable<ggml_abort_callbackFunction>.isolateLocal(
+    (Pointer<Void> _) {
+      final running = state.inFlightGenerateId;
+      return running != null && abortTarget.value == running;
+    },
+    exceptionalReturn: false,
+  );
+  state.abortCallback = callback;
+  LlamaLibrary.bindings.llama_set_abort_callback(
+    state.context.pointer,
+    callback.nativeFunction,
+    nullptr,
+  );
+}
+
+bool _isAborted(Object e) => e is LlamaDecodeException && e.isAborted;
 
 Future<void> _dispatch(
   EngineCommand cmd,
@@ -299,7 +338,9 @@ Future<void> _runGenerate(
       );
     }
   } catch (e, st) {
-    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+    reply.send(_isAborted(e)
+        ? EngineGenerationCancelled(cmd.requestId)
+        : EngineErrorResponse(cmd.requestId, '$e\n$st'));
   } finally {
     state.inFlightGenerateId = null;
     state.cancelledRequests.remove(cmd.requestId);
@@ -372,7 +413,9 @@ Future<void> _runGenerateChat(
       );
     }
   } catch (e, st) {
-    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+    reply.send(_isAborted(e)
+        ? EngineGenerationCancelled(cmd.requestId)
+        : EngineErrorResponse(cmd.requestId, '$e\n$st'));
   } finally {
     state.inFlightGenerateId = null;
     state.cancelledRequests.remove(cmd.requestId);
@@ -935,6 +978,14 @@ void _shutdown(
     } catch (_) {/* ignore */}
   }
   state.loras.clear();
+  final abortCallback = state.abortCallback;
+  if (abortCallback != null) {
+    try {
+      LlamaLibrary.bindings
+          .llama_set_abort_callback(state.context.pointer, nullptr, nullptr);
+    } catch (_) {/* ignore */}
+    abortCallback.close();
+  }
   // We deliberately do NOT dispose the model or context here. With multiple
   // engines in a process, freeing one worker's model/context can crash the
   // other worker's outstanding operations because the backend is shared and

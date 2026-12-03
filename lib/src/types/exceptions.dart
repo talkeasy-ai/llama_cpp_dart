@@ -31,6 +31,12 @@ final class LlamaDecodeException extends LlamaException {
   final int code;
   const LlamaDecodeException(this.code, String message) : super(message);
 
+  /// `llama_decode`'s return code when the abort callback stopped it.
+  static const int aborted = 2;
+
+  /// True when the decode was stopped on purpose (a cancelled generate).
+  bool get isAborted => code == aborted;
+
   @override
   String toString() => 'LlamaDecodeException(code=$code): $message';
 }
