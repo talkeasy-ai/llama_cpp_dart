@@ -31,6 +31,10 @@ final class EngineBootstrap {
   final ContextParams contextParams;
   final MultimodalParams? multimodalParams;
 
+  /// Install an abort callback so cancelling a generate interrupts a
+  /// running `llama_decode` (see `LlamaEngine.spawn`'s `abortableDecode`).
+  final bool abortableDecode;
+
   const EngineBootstrap({
     required this.replyPort,
     required this.libraryPath,
@@ -39,6 +43,7 @@ final class EngineBootstrap {
     this.useProcessSymbols = false,
     this.backendDirectory,
     this.multimodalParams,
+    this.abortableDecode = false,
   });
 }
 
@@ -222,6 +227,38 @@ final class EmbedBatchResponse extends EngineResponse {
   });
 }
 
+/// Load a LoRA adapter `.gguf` from disk against the worker's model and
+/// register it under [loraId] for later use in [SetLoraAdaptersCommand].
+final class LoadLoraCommand extends EngineCommand {
+  final int loraId;
+  final String path;
+  const LoadLoraCommand(super.requestId, {required this.loraId, required this.path});
+}
+
+/// Drop a previously loaded adapter. Detach it from the context first via
+/// [SetLoraAdaptersCommand] — freeing an adapter while applied is undefined
+/// behavior in llama.cpp.
+final class UnloadLoraCommand extends EngineCommand {
+  final int loraId;
+  const UnloadLoraCommand(super.requestId, {required this.loraId});
+}
+
+/// One entry in a [SetLoraAdaptersCommand] stack: an adapter (by the id
+/// returned from [LoadLoraCommand]) and the scale to apply it at.
+final class LoraStackEntry {
+  final int loraId;
+  final double scale;
+  const LoraStackEntry(this.loraId, {this.scale = 1.0});
+}
+
+/// Replace the context's active LoRA stack. Pass an empty [bindings] list
+/// to clear all adapters. Mirrors `LlamaContext.setLoraAdapters` — applies
+/// to the whole shared context, not any single session.
+final class SetLoraAdaptersCommand extends EngineCommand {
+  final List<LoraStackEntry> bindings;
+  const SetLoraAdaptersCommand(super.requestId, {required this.bindings});
+}
+
 final class CancelCommand extends EngineCommand {
   /// Id of the in-flight generate request to cancel.
   final int targetRequestId;
@@ -315,6 +352,12 @@ final class EngineReadyResponse extends EngineResponse {
   /// debug performance differences without parsing logs.
   final List<BackendDevice> devices;
 
+  /// Address of the worker's native abort slot (an `int64`), or 0 when the
+  /// engine wasn't spawned with `abortableDecode`. The main isolate writes
+  /// the id of a cancelled generate here; the worker's abort callback reads
+  /// it while `llama_decode` runs, when the worker can't receive messages.
+  final int abortTargetAddress;
+
   const EngineReadyResponse(
     super.requestId,
     this.commandPort, {
@@ -325,6 +368,7 @@ final class EngineReadyResponse extends EngineResponse {
     this.audioSampleRate = -1,
     this.canShift = true,
     this.devices = const <BackendDevice>[],
+    this.abortTargetAddress = 0,
   });
 }
 

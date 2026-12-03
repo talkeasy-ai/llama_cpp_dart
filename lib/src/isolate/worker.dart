@@ -5,6 +5,9 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
+
+import '../adapter/lora.dart';
 import '../batch/batch.dart';
 import '../chat/chat_template.dart';
 import '../context/context.dart';
@@ -23,6 +26,7 @@ import '../session/session.dart';
 import '../session/state_codec.dart';
 import '../tokenizer/tokenizer.dart';
 import '../tokenizer/utf8_accumulator.dart';
+import '../types/exceptions.dart';
 import 'messages.dart';
 
 /// Top-level entry point for the engine worker isolate.
@@ -88,6 +92,14 @@ Future<void> runEngineWorker(EngineBootstrap bootstrap) async {
     }
   }
 
+  // Abort slot (see EngineReadyResponse.abortTargetAddress). Never freed:
+  // the main isolate may write to it until the process exits, and it's
+  // 8 bytes.
+  Pointer<Int64>? abortTarget;
+  if (bootstrap.abortableDecode) {
+    abortTarget = calloc<Int64>()..value = -1;
+  }
+
   final loadedModel = model;
   final loadedContext = context;
 
@@ -132,6 +144,7 @@ Future<void> runEngineWorker(EngineBootstrap bootstrap) async {
       audioSampleRate: audioSampleRate,
       canShift: canShift,
       devices: devices,
+      abortTargetAddress: abortTarget?.address ?? 0,
     ),
   );
 
@@ -141,6 +154,7 @@ Future<void> runEngineWorker(EngineBootstrap bootstrap) async {
     modelTemplate: modelTemplate,
     multimodal: mtmd,
   );
+  if (abortTarget != null) _installAbortCallback(state, abortTarget);
   final completer = Completer<void>();
 
   commandRx.listen((dynamic msg) {
@@ -185,12 +199,39 @@ class _WorkerState {
   final String? modelTemplate;
   final MultimodalContext? multimodal;
   final Map<int, LlamaSession> sessions = <int, LlamaSession>{};
+  final Map<int, LlamaLora> loras = <int, LlamaLora>{};
   final Set<int> cancelledRequests = <int>{};
   int? inFlightGenerateId;
   bool shuttingDown = false;
   bool shutdownCompleted = false;
   int? shutdownRequestId;
+  NativeCallable<ggml_abort_callbackFunction>? abortCallback;
 }
+
+/// Makes llama.cpp stop a running decode once the main isolate writes the
+/// in-flight generate's id into [abortTarget].
+///
+/// llama.cpp's CPU backend calls the callback between graph nodes, only on
+/// compute thread 0, which is the thread that called `llama_decode`: this
+/// isolate's thread. That is what makes an isolate-local Dart callback
+/// safe here. The decode then returns [LlamaDecodeException.aborted].
+void _installAbortCallback(_WorkerState state, Pointer<Int64> abortTarget) {
+  final callback = NativeCallable<ggml_abort_callbackFunction>.isolateLocal(
+    (Pointer<Void> _) {
+      final running = state.inFlightGenerateId;
+      return running != null && abortTarget.value == running;
+    },
+    exceptionalReturn: false,
+  );
+  state.abortCallback = callback;
+  LlamaLibrary.bindings.llama_set_abort_callback(
+    state.context.pointer,
+    callback.nativeFunction,
+    nullptr,
+  );
+}
+
+bool _isAborted(Object e) => e is LlamaDecodeException && e.isAborted;
 
 Future<void> _dispatch(
   EngineCommand cmd,
@@ -263,6 +304,15 @@ Future<void> _dispatch(
 
       case LoadSessionStateCommand():
         _runLoadSessionState(cmd, state, reply);
+
+      case LoadLoraCommand():
+        _runLoadLora(cmd, state, reply);
+
+      case UnloadLoraCommand():
+        _runUnloadLora(cmd, state, reply);
+
+      case SetLoraAdaptersCommand():
+        _runSetLoraAdapters(cmd, state, reply);
 
       case CancelCommand():
       case ShutdownCommand():
@@ -361,7 +411,9 @@ Future<void> _runGenerate(
       );
     }
   } catch (e, st) {
-    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+    reply.send(_isAborted(e)
+        ? EngineGenerationCancelled(cmd.requestId)
+        : EngineErrorResponse(cmd.requestId, '$e\n$st'));
   } finally {
     state.inFlightGenerateId = null;
     state.cancelledRequests.remove(cmd.requestId);
@@ -444,7 +496,9 @@ Future<void> _runGenerateChat(
       );
     }
   } catch (e, st) {
-    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+    reply.send(_isAborted(e)
+        ? EngineGenerationCancelled(cmd.requestId)
+        : EngineErrorResponse(cmd.requestId, '$e\n$st'));
   } finally {
     state.inFlightGenerateId = null;
     state.cancelledRequests.remove(cmd.requestId);
@@ -573,6 +627,69 @@ void _runLoadSessionState(
         kvHead: decoded.metadata.kvHead,
       ),
     );
+  } catch (e, st) {
+    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+  }
+}
+
+void _runLoadLora(
+  LoadLoraCommand cmd,
+  _WorkerState state,
+  SendPort reply,
+) {
+  if (state.loras.containsKey(cmd.loraId)) {
+    reply.send(EngineErrorResponse(
+      cmd.requestId,
+      'lora ${cmd.loraId} already loaded',
+    ));
+    return;
+  }
+  try {
+    state.loras[cmd.loraId] =
+        LlamaLora.load(model: state.model, path: cmd.path);
+    reply.send(EngineAckResponse(cmd.requestId));
+  } catch (e, st) {
+    reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
+  }
+}
+
+void _runUnloadLora(
+  UnloadLoraCommand cmd,
+  _WorkerState state,
+  SendPort reply,
+) {
+  final lora = state.loras.remove(cmd.loraId);
+  if (lora == null) {
+    reply.send(EngineErrorResponse(
+      cmd.requestId,
+      'no lora ${cmd.loraId}',
+    ));
+    return;
+  }
+  lora.dispose();
+  reply.send(EngineAckResponse(cmd.requestId));
+}
+
+void _runSetLoraAdapters(
+  SetLoraAdaptersCommand cmd,
+  _WorkerState state,
+  SendPort reply,
+) {
+  try {
+    final bindings = <LoraBinding>[];
+    for (final entry in cmd.bindings) {
+      final lora = state.loras[entry.loraId];
+      if (lora == null) {
+        reply.send(EngineErrorResponse(
+          cmd.requestId,
+          'no lora ${entry.loraId}',
+        ));
+        return;
+      }
+      bindings.add(LoraBinding(lora, scale: entry.scale));
+    }
+    state.context.setLoraAdapters(bindings);
+    reply.send(EngineAckResponse(cmd.requestId));
   } catch (e, st) {
     reply.send(EngineErrorResponse(cmd.requestId, '$e\n$st'));
   }
@@ -987,6 +1104,33 @@ void _tryCompleteShutdown(
     }
   }
   state.sessions.clear();
+
+  // Detach before freeing: freeing an adapter while applied to the context
+  // is undefined behavior in llama.cpp.
+  try {
+    state.context.clearLoraAdapters();
+  } catch (e) {
+    errors.add('lora detach: $e');
+  }
+  for (final lora in state.loras.values) {
+    try {
+      lora.dispose();
+    } catch (e) {
+      errors.add('lora dispose: $e');
+    }
+  }
+  state.loras.clear();
+  // Detach the abort callback before the context is freed.
+  final abortCallback = state.abortCallback;
+  if (abortCallback != null) {
+    try {
+      LlamaLibrary.bindings
+          .llama_set_abort_callback(state.context.pointer, nullptr, nullptr);
+    } catch (e) {
+      errors.add('abort callback detach: $e');
+    }
+    abortCallback.close();
+  }
 
   // These are per-engine allocations and can be released independently of
   // other workers. Keep process-global backend state alive: LlamaLibrary's

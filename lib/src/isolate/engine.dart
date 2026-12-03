@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:isolate';
 
 import '../chat/chat_message.dart';
@@ -120,9 +121,15 @@ final class LlamaEngine {
   final Map<int, StreamController<GenerationEvent>> _streams =
       <int, StreamController<GenerationEvent>>{};
   final Set<int> _sessionIds = <int>{};
+  final Set<int> _loraIds = <int>{};
   int _nextRequestId = 1;
   int _nextSessionId = 1;
+  int _nextLoraId = 1;
   bool _disposed = false;
+
+  /// The worker's native abort slot, when spawned with `abortableDecode`.
+  /// Writing a generate's request id here makes its running decode stop.
+  Pointer<Int64>? _abortTarget;
 
   LlamaEngine._(this._isolate, this._commandPort, this._responsePort);
 
@@ -135,12 +142,20 @@ final class LlamaEngine {
   ///
   /// For iOS / macOS apps where `llama.xcframework` was embedded via
   /// Xcode, use [spawnFromProcess] instead — no path is needed.
+  ///
+  /// With [abortableDecode], cancelling a generate stream also interrupts
+  /// the `llama_decode` call that is running, prompt prefill included,
+  /// instead of waiting for it to return. The abort check is a Dart
+  /// callback that llama.cpp's CPU backend calls on the decoding thread.
+  /// Leave it off for GPU backends (e.g. Metal), which may call it from
+  /// their own threads, where a Dart callback can't run.
   static Future<LlamaEngine> spawn({
     String? libraryPath,
     required ModelParams modelParams,
     required ContextParams contextParams,
     MultimodalParams? multimodalParams,
     String? backendDirectory,
+    bool abortableDecode = false,
   }) {
     return _spawnInternal(
       libraryPath: libraryPath ?? LlamaLibrary.defaultFileName(),
@@ -149,6 +164,7 @@ final class LlamaEngine {
       modelParams: modelParams,
       contextParams: contextParams,
       multimodalParams: multimodalParams,
+      abortableDecode: abortableDecode,
     );
   }
 
@@ -159,6 +175,7 @@ final class LlamaEngine {
     required ModelParams modelParams,
     required ContextParams contextParams,
     MultimodalParams? multimodalParams,
+    bool abortableDecode = false,
   }) async {
     final responsePort = ReceivePort();
     final ready = Completer<EngineResponse>();
@@ -189,6 +206,7 @@ final class LlamaEngine {
         contextParams: contextParams,
         multimodalParams: multimodalParams,
         backendDirectory: backendDirectory,
+        abortableDecode: abortableDecode,
       ),
       errorsAreFatal: true,
       debugName: 'llama_cpp_dart.worker',
@@ -217,6 +235,10 @@ final class LlamaEngine {
     built._audioSampleRate = readyResponse.audioSampleRate;
     built._canShift = readyResponse.canShift;
     built._devices = readyResponse.devices;
+    if (readyResponse.abortTargetAddress != 0) {
+      built._abortTarget =
+          Pointer<Int64>.fromAddress(readyResponse.abortTargetAddress);
+    }
     built._responseSub = sub;
     engine = built;
     return built;
@@ -233,6 +255,7 @@ final class LlamaEngine {
     required ModelParams modelParams,
     required ContextParams contextParams,
     MultimodalParams? multimodalParams,
+    bool abortableDecode = false,
   }) async {
     return _spawnInternal(
       libraryPath: '<process>',
@@ -240,6 +263,7 @@ final class LlamaEngine {
       modelParams: modelParams,
       contextParams: contextParams,
       multimodalParams: multimodalParams,
+      abortableDecode: abortableDecode,
     );
   }
 
@@ -353,6 +377,51 @@ final class LlamaEngine {
         ),
     ];
   }
+
+  /// Load a LoRA adapter `.gguf` from disk against this engine's model.
+  ///
+  /// Returns an id to pass into [setLoraAdapters]. One adapter can be
+  /// referenced by multiple [setLoraAdapters] calls; load it once and swap
+  /// it in and out by scale rather than reloading per turn.
+  Future<int> loadLora(String path) async {
+    _ensureAlive();
+    final loraId = _nextLoraId++;
+    await _request<EngineAckResponse>(
+      (id) => LoadLoraCommand(id, loraId: loraId, path: path),
+    );
+    _loraIds.add(loraId);
+    return loraId;
+  }
+
+  /// Detach [loraId] from the context (if active) and free it. Call this
+  /// only after no [setLoraAdapters] call still references it.
+  Future<void> unloadLora(int loraId) async {
+    _ensureAlive();
+    if (!_loraIds.contains(loraId)) return;
+    await _request<EngineAckResponse>(
+      (id) => UnloadLoraCommand(id, loraId: loraId),
+    );
+    _loraIds.remove(loraId);
+  }
+
+  /// Replace the engine's active LoRA stack with [bindings]. Pass an empty
+  /// list to clear all adapters. Applies to the whole shared context, so it
+  /// affects every session/generate call made after it returns until the
+  /// next [setLoraAdapters] call.
+  Future<void> setLoraAdapters(List<EngineLoraBinding> bindings) async {
+    _ensureAlive();
+    await _request<EngineAckResponse>(
+      (id) => SetLoraAdaptersCommand(
+        id,
+        bindings: [
+          for (final b in bindings) LoraStackEntry(b.loraId, scale: b.scale),
+        ],
+      ),
+    );
+  }
+
+  /// Detach every active LoRA adapter from the context.
+  Future<void> clearLoraAdapters() => setLoraAdapters(const []);
 
   /// Shut down the worker isolate. Cancels all in-flight streams.
   Future<void> dispose() async {
@@ -477,6 +546,9 @@ final class LlamaEngine {
       onCancel: () {
         if (sentCancel || _disposed) return;
         sentCancel = true;
+        // The worker can't read messages while it's inside llama_decode;
+        // its abort callback reads this slot instead.
+        _abortTarget?.value = id;
         _commandPort.send(CancelCommand(_nextRequestId++, targetRequestId: id));
         _streams.remove(id);
       },
@@ -577,6 +649,14 @@ final class LlamaEngine {
       throw const LlamaLibraryException('LlamaEngine has been disposed.');
     }
   }
+}
+
+/// One entry in an [LlamaEngine.setLoraAdapters] call: a loaded adapter (by
+/// the id [LlamaEngine.loadLora] returned) and the scale to apply it at.
+final class EngineLoraBinding {
+  final int loraId;
+  final double scale;
+  const EngineLoraBinding(this.loraId, {this.scale = 1.0});
 }
 
 /// A handle to a session running inside the engine worker isolate.
