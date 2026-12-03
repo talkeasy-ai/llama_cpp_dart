@@ -6,11 +6,15 @@
 #
 # Output: build/android/llama-cpp-dart.aar
 #
-# Usage: tool/build_android_aar.sh [--ndk PATH] [--abi arm64-v8a] [--clean]
+# Usage: tool/build_android_aar.sh [--ndk PATH] [--abi arm64-v8a]
+#                                  [--cpu-arm-arch ARCH] [--clean]
 #
 # Defaults:
-#   --ndk   $ANDROID_NDK_ROOT or /Users/adel/Library/Android/sdk/ndk/<latest>
-#   --abi   arm64-v8a (the only one that ships)
+#   --ndk           $ANDROID_NDK_ROOT or /Users/adel/Library/Android/sdk/ndk/<latest>
+#   --abi           arm64-v8a (the only one that ships)
+#   --cpu-arm-arch  empty: GGML_CPU_ARM_ARCH is not passed, so ggml targets the
+#                   toolchain's baseline armv8-a. Example of an opt-in for newer
+#                   cores: armv8.6-a+dotprod+i8mm (drops support for older CPUs).
 
 set -euo pipefail
 
@@ -22,12 +26,14 @@ AAR_OUT="$OUT_ROOT/llama-cpp-dart.aar"
 NDK="${ANDROID_NDK_ROOT:-}"
 ABI="arm64-v8a"
 CLEAN=0
+CPU_ARM_ARCH=""
 ANDROID_PLATFORM=26 # Android 8.0 (Oreo). Common floor for modern apps.
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ndk) NDK="$2"; shift 2 ;;
     --abi) ABI="$2"; shift 2 ;;
+    --cpu-arm-arch) CPU_ARM_ARCH="$2"; shift 2 ;;
     --clean) CLEAN=1; shift ;;
     -h|--help)
       grep -E '^# ' "$0" | sed 's/^# \{0,1\}//'
@@ -73,7 +79,12 @@ if [[ "$CLEAN" -eq 1 ]]; then
 fi
 mkdir -p "$BUILD_DIR"
 
-echo "==== configuring llama.cpp for Android $ABI (platform $ANDROID_PLATFORM)"
+EXTRA_CMAKE_ARGS=()
+if [[ -n "$CPU_ARM_ARCH" ]]; then
+  EXTRA_CMAKE_ARGS+=("-DGGML_CPU_ARM_ARCH=$CPU_ARM_ARCH")
+fi
+
+echo "==== configuring llama.cpp for Android $ABI (platform $ANDROID_PLATFORM, cpu arch: ${CPU_ARM_ARCH:-baseline})"
 cmake -G Ninja -B "$BUILD_DIR" -S "$LLAMA_SRC" \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI="$ABI" \
@@ -91,7 +102,8 @@ cmake -G Ninja -B "$BUILD_DIR" -S "$LLAMA_SRC" \
   -DGGML_OPENMP=OFF \
   -DGGML_LLAMAFILE=OFF \
   -DGGML_NATIVE=OFF \
-  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG"
+  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG" \
+  ${EXTRA_CMAKE_ARGS[@]+"${EXTRA_CMAKE_ARGS[@]}"}
 
 echo "==== building"
 cmake --build "$BUILD_DIR" --parallel

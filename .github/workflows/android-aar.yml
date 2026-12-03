@@ -1,0 +1,141 @@
+name: android-aar
+
+# Builds llama-cpp-dart.aar (arm64-v8a, CPU + mtmd) from the pinned
+# src/llama.cpp submodule and publishes it as a GitHub release tagged
+# aar-<short sha> of the source commit.
+#
+#   pull_request       -> build + upload a workflow artifact, no release
+#   push to main       -> build + release
+#   workflow_dispatch  -> build + release (release only when run on main)
+#
+# The tag-driven build-android.yml (v* tags, also builds Hexagon) is separate.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-aar.yml'
+      - 'src/llama.cpp'
+      - 'tool/build_android_aar.sh'
+      - 'tool/check_android_aar_alignment.sh'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-aar.yml'
+      - 'src/llama.cpp'
+      - 'tool/build_android_aar.sh'
+      - 'tool/check_android_aar_alignment.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-aar-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # r28c (28.2.13676358) is the NDK the app's current AAR was built with, and
+  # r28+ emits 16 KB-aligned LOAD segments by default.
+  NDK_VERSION: 28.2.13676358
+  # CPU target. Empty = ggml's baseline armv8-a, as shipped today.
+  # To target newer cores only, set e.g. armv8.6-a+dotprod+i8mm (this drops
+  # phones without those extensions). KleidiAI would additionally need
+  # -DGGML_CPU_KLEIDIAI=ON in tool/build_android_aar.sh.
+  CPU_ARM_ARCH: ''
+
+jobs:
+  build:
+    name: Build AAR (arm64-v8a)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      llama_cpp: ${{ steps.meta.outputs.llama_cpp }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          submodules: recursive
+
+      - name: Release metadata
+        id: meta
+        run: |
+          echo "tag=aar-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "llama_cpp=$(git -C src/llama.cpp rev-parse HEAD) ($(git -C src/llama.cpp describe --tags --always))" >> "$GITHUB_OUTPUT"
+
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Install Android NDK ${{ env.NDK_VERSION }}
+        id: ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          grep Pkg.Revision "$ndk/source.properties"
+          echo "path=$ndk" >> "$GITHUB_OUTPUT"
+
+      - name: Build AAR
+        run: |
+          tool/build_android_aar.sh --ndk "${{ steps.ndk.outputs.path }}" \
+            --abi arm64-v8a --cpu-arm-arch "$CPU_ARM_ARCH" --clean
+
+      - name: Verify 16 KB ELF alignment
+        run: |
+          tool/check_android_aar_alignment.sh build/android/llama-cpp-dart.aar \
+            "${{ steps.ndk.outputs.path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+
+      - name: Stage and checksum
+        id: checksum
+        run: |
+          mkdir dist
+          cp build/android/llama-cpp-dart.aar dist/
+          cd dist
+          sha256sum llama-cpp-dart.aar > llama-cpp-dart.aar.sha256
+          cat llama-cpp-dart.aar.sha256
+          echo "sha256=$(cut -d' ' -f1 llama-cpp-dart.aar.sha256)" >> "$GITHUB_OUTPUT"
+          unzip -l llama-cpp-dart.aar
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: llama-cpp-dart-aar
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: llama-cpp-dart-aar
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          LLAMA_CPP: ${{ needs.build.outputs.llama_cpp }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          # One release per source commit; never replace published assets.
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::release $TAG already exists; leaving it unchanged"
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          Android AAR built from ${GITHUB_SHA} by run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}.
+
+          - llama.cpp: ${LLAMA_CPP}
+          - NDK: ${NDK_VERSION}, ABI arm64-v8a, minSdk 26
+          - CPU arch: ${CPU_ARM_ARCH:-baseline armv8-a}
+          - sha256 (llama-cpp-dart.aar): \`${SHA256}\`
+          EOF
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "llama-cpp-dart.aar ${TAG#aar-}" \
+            --notes-file notes.md \
+            dist/llama-cpp-dart.aar dist/llama-cpp-dart.aar.sha256
