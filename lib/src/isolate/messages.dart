@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import '../chat/chat_message.dart';
 import '../context/context_params.dart';
+import '../diagnostics/perf.dart';
 import '../ffi/backends.dart';
 import '../generation/context_shift.dart';
 import '../generation/event.dart';
@@ -257,6 +258,42 @@ final class LoraStackEntry {
 final class SetLoraAdaptersCommand extends EngineCommand {
   final List<LoraStackEntry> bindings;
   const SetLoraAdaptersCommand(super.requestId, {required this.bindings});
+}
+
+/// Read the shared context's performance counters (`llama_perf_context`),
+/// optionally resetting them after the read. Counters cover every session
+/// on the engine, since they all share one context.
+final class PerfCommand extends EngineCommand {
+  /// Reset the counters after reading them, so the next read covers only
+  /// the work done in between.
+  final bool reset;
+  const PerfCommand(super.requestId, {this.reset = false});
+}
+
+/// Returned for a successful [PerfCommand].
+final class PerfResponse extends EngineResponse {
+  final ContextPerf perf;
+  const PerfResponse(super.requestId, this.perf);
+}
+
+/// Tokenize [text] with the model's vocab. Touches no session and no KV
+/// cache, so it is safe between generates.
+final class TokenizeCommand extends EngineCommand {
+  final String text;
+  final bool addSpecial;
+  final bool parseSpecial;
+  const TokenizeCommand(
+    super.requestId, {
+    required this.text,
+    required this.addSpecial,
+    required this.parseSpecial,
+  });
+}
+
+/// Returned for a successful [TokenizeCommand].
+final class TokenizeResponse extends EngineResponse {
+  final List<int> tokens;
+  const TokenizeResponse(super.requestId, this.tokens);
 }
 
 final class CancelCommand extends EngineCommand {

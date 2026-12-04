@@ -314,6 +314,19 @@ Future<void> _dispatch(
       case SetLoraAdaptersCommand():
         _runSetLoraAdapters(cmd, state, reply);
 
+      case PerfCommand():
+        final perf = state.context.perf();
+        if (cmd.reset) state.context.resetPerf();
+        reply.send(PerfResponse(cmd.requestId, perf));
+
+      case TokenizeCommand():
+        final tokens = Tokenizer(state.model.vocab).encode(
+          cmd.text,
+          addSpecial: cmd.addSpecial,
+          parseSpecial: cmd.parseSpecial,
+        );
+        reply.send(TokenizeResponse(cmd.requestId, tokens));
+
       case CancelCommand():
       case ShutdownCommand():
         // Handled in the receive-port listener directly.
