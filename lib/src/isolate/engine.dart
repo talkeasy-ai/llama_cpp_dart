@@ -4,6 +4,7 @@ import 'dart:isolate';
 
 import '../chat/chat_message.dart';
 import '../context/context_params.dart';
+import '../diagnostics/perf.dart';
 import '../ffi/backends.dart';
 import '../ffi/library_loader.dart';
 import '../generation/context_shift.dart';
@@ -422,6 +423,69 @@ final class LlamaEngine {
 
   /// Detach every active LoRA adapter from the context.
   Future<void> clearLoraAdapters() => setLoraAdapters(const []);
+
+  /// Snapshot of the context's performance counters: prompt and generated
+  /// token counts, the time spent on each, and how many tokens were reused
+  /// from the KV cache.
+  ///
+  /// The counters cover every session on this engine (they share one
+  /// context) and accumulate until reset. Pass [reset] to zero them after
+  /// the read, so the next call covers only the work done in between —
+  /// for example, reset before a generate and read after it for that
+  /// generate's numbers.
+  ///
+  /// llama.cpp only records them when the engine was spawned with
+  /// `ContextParams(noPerf: false)`; with the default (`noPerf: true`)
+  /// the times read zero.
+  ///
+  /// llama.cpp reports at least 1 for [ContextPerf.promptTokens] and
+  /// [ContextPerf.generatedTokens] (`llama_perf_context` clamps them), so
+  /// no work since a reset reads as 1 token in 0 ms. Check the matching
+  /// time before trusting a count of 1.
+  Future<ContextPerf> perf({bool reset = false}) async {
+    final response = await _request<PerfResponse>(
+      (id) => PerfCommand(id, reset: reset),
+    );
+    return response.perf;
+  }
+
+  /// Zero the context's performance counters. See [perf].
+  Future<void> resetPerf() => perf(reset: true);
+
+  /// Tokenize [text] with the model's vocab and return the token ids.
+  ///
+  /// Touches no session and no KV cache, so it can run between generates —
+  /// for example, to count a prompt's tokens before or after generating.
+  /// [addSpecial] and [parseSpecial] mean the same as on
+  /// [EngineSession.append].
+  Future<List<int>> tokenize(
+    String text, {
+    bool addSpecial = false,
+    bool parseSpecial = true,
+  }) async {
+    final response = await _request<TokenizeResponse>(
+      (id) => TokenizeCommand(
+        id,
+        text: text,
+        addSpecial: addSpecial,
+        parseSpecial: parseSpecial,
+      ),
+    );
+    return response.tokens;
+  }
+
+  /// Number of tokens [text] tokenizes to. See [tokenize].
+  Future<int> countTokens(
+    String text, {
+    bool addSpecial = false,
+    bool parseSpecial = true,
+  }) async =>
+      (await tokenize(
+        text,
+        addSpecial: addSpecial,
+        parseSpecial: parseSpecial,
+      ))
+          .length;
 
   /// Shut down the worker isolate. Cancels all in-flight streams.
   Future<void> dispose() async {
