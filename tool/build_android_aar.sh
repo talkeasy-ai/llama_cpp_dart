@@ -115,13 +115,14 @@ cmake --build "$BUILD_DIR" --parallel
 cmake --install "$BUILD_DIR"
 
 # Collect runtime .so files. cmake --install drops them under
-# $INSTALL_DIR/lib/. With GGML_CPU_ALL_VARIANTS this includes the
-# per-feature CPU backend variants (libggml-cpu-{dotprod,i8mm,...}.so),
-# which the runtime picks at load time, so ship them all.
+# $INSTALL_DIR/lib/, except the per-feature CPU backend variants
+# (libggml-cpu-*.so), which with GGML_BACKEND_DL install to
+# $INSTALL_DIR/bin/. Ship them all: the runtime picks the best variant at
+# load time.
 RUNTIME_SOS=()
 while IFS= read -r so; do
   RUNTIME_SOS+=("$so")
-done < <(find "$INSTALL_DIR/lib" -maxdepth 1 -type f \
+done < <(find "$INSTALL_DIR/lib" "$INSTALL_DIR/bin" -maxdepth 1 -type f \
   \( -name 'libllama.so' -o -name 'libggml*.so' -o -name 'libmtmd.so' \) \
   2>/dev/null | sort)
 if [[ ${#RUNTIME_SOS[@]} -eq 0 ]]; then
