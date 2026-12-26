@@ -162,11 +162,7 @@ final class LlamaLibrary {
     if (dir != null) {
       final dirPtr = dir.toNativeUtf8(allocator: calloc);
       try {
-        // ignore: avoid_print
-        print('[llama-loader] reg before: ${bindings.ggml_backend_reg_count()}');
         bindings.ggml_backend_load_all_from_path(dirPtr.cast());
-        // ignore: avoid_print
-        print('[llama-loader] reg after: ${bindings.ggml_backend_reg_count()}');
       } finally {
         calloc.free(dirPtr);
       }
