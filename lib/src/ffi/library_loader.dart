@@ -122,10 +122,6 @@ final class LlamaLibrary {
     if (Platform.isAndroid && dir == null) {
       dir = _resolveAndroidLibraryDir(path);
     }
-    if (Platform.isAndroid) {
-      // ignore: avoid_print
-      print('[llama-loader] android backend dir: "$dir"');
-    }
     final mtmdName = _mtmdFileName();
     if (mtmdName != null) {
       if (dir == null) {
@@ -175,8 +171,6 @@ final class LlamaLibrary {
         calloc.free(dirPtr);
       }
     } else {
-      // ignore: avoid_print
-      print('[llama-loader] no backend dir; calling load_all()');
       bindings.ggml_backend_load_all();
     }
 
@@ -294,17 +288,6 @@ final class LlamaLibrary {
         : requestedPath;
     try {
       final maps = File('/proc/self/maps').readAsLinesSync();
-      // ignore: avoid_print
-      print('[llama-loader] maps lines: ${maps.length}, '
-          'with "$basename": ${maps.where((l) => l.contains(basename)).length}');
-      for (final line in maps.where((l) => l.contains(basename))) {
-        // ignore: avoid_print
-        print('[llama-loader]   $line');
-      }
-      for (final line in maps.take(6)) {
-        // ignore: avoid_print
-        print('[llama-loader] raw: $line');
-      }
       for (final line in maps) {
         // Format: "addr-addr perms offset dev inode  /path/to/lib.so"
         final slash = line.indexOf('/');
@@ -315,9 +298,8 @@ final class LlamaLibrary {
           return libPath.substring(0, i);
         }
       }
-    } on FileSystemException catch (e) {
-      // ignore: avoid_print
-      print('[llama-loader] /proc/self/maps read failed: $e');
+    } on FileSystemException {
+      // /proc not readable — bail.
     }
     return null;
   }
