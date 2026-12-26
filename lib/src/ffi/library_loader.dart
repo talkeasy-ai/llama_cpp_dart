@@ -301,6 +301,11 @@ final class LlamaLibrary {
         // ignore: avoid_print
         print('[llama-loader]   $line');
       }
+      for (final line in maps.where((l) => l.contains('.apk'))) {
+        // ignore: avoid_print
+        print('[llama-loader] apk: $line');
+        break;
+      }
       for (final line in maps) {
         // Format: "addr-addr perms offset dev inode  /path/to/lib.so"
         final slash = line.indexOf('/');
