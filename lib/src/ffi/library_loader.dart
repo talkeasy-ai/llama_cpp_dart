@@ -294,6 +294,13 @@ final class LlamaLibrary {
         : requestedPath;
     try {
       final maps = File('/proc/self/maps').readAsLinesSync();
+      // ignore: avoid_print
+      print('[llama-loader] maps lines: ${maps.length}, '
+          'with "$basename": ${maps.where((l) => l.contains(basename)).length}');
+      for (final line in maps.where((l) => l.contains(basename))) {
+        // ignore: avoid_print
+        print('[llama-loader]   $line');
+      }
       for (final line in maps) {
         // Format: "addr-addr perms offset dev inode  /path/to/lib.so"
         final slash = line.indexOf('/');
@@ -304,8 +311,9 @@ final class LlamaLibrary {
           return libPath.substring(0, i);
         }
       }
-    } on FileSystemException {
-      // /proc not readable — bail.
+    } on FileSystemException catch (e) {
+      // ignore: avoid_print
+      print('[llama-loader] /proc/self/maps read failed: $e');
     }
     return null;
   }
