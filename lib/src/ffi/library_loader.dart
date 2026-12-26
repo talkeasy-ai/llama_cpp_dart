@@ -301,9 +301,9 @@ final class LlamaLibrary {
         // ignore: avoid_print
         print('[llama-loader]   $line');
       }
-      for (final line in maps.where((l) => l.contains('/')).take(15)) {
+      for (final line in maps.take(6)) {
         // ignore: avoid_print
-        print('[llama-loader] sample: $line');
+        print('[llama-loader] raw: $line');
       }
       for (final line in maps) {
         // Format: "addr-addr perms offset dev inode  /path/to/lib.so"
