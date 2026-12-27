@@ -113,7 +113,15 @@ final class LlamaLibrary {
     //   2. Otherwise look in the same directory as libllama (or the
     //      explicit [backendDirectory] override) and open by full path.
     DynamicLibrary? mtmd;
-    final dir = backendDirectory ?? _dirOf(path);
+    var dir = backendDirectory ?? _dirOf(path);
+    // On Android a basename path resolves through the app's jniLibs dir.
+    // The per-feature CPU backend variants ship there too, so resolve it
+    // from /proc/self/maps and point ggml_backend_load_all_from_path at
+    // it: otherwise the loader's default search (exe dir, cwd) never
+    // finds them and no CPU backend loads.
+    if (Platform.isAndroid && dir == null) {
+      dir = _resolveAndroidLibraryDir(path);
+    }
     final mtmdName = _mtmdFileName();
     if (mtmdName != null) {
       if (dir == null) {

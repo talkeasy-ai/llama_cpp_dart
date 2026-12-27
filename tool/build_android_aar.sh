@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
-# Build an Android AAR containing libllama.so + libggml.so family +
-# libmtmd.so for arm64-v8a. CPU + mtmd; no Hexagon (that needs the
-# Hexagon SDK + Snapdragon Docker toolchain — see plan.md M8.5).
+# Build an Android AAR containing libllama.so + the ggml shared libraries
+# (CPU backend built with GGML_CPU_ALL_VARIANTS: per-feature dotprod/i8mm
+# variants with KleidiAI kernels, dispatched at runtime) + libmtmd.so for
+# arm64-v8a. CPU + mtmd; no Hexagon (that needs the Hexagon SDK +
+# Snapdragon Docker toolchain — see plan.md M8.5).
 #
 # Output: build/android/llama-cpp-dart.aar
 #
@@ -102,7 +104,11 @@ cmake -G Ninja -B "$BUILD_DIR" -S "$LLAMA_SRC" \
   -DGGML_OPENMP=OFF \
   -DGGML_LLAMAFILE=OFF \
   -DGGML_NATIVE=OFF \
-  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG" \
+  -DGGML_BACKEND_DL=ON \
+  -DGGML_CPU_ALL_VARIANTS=ON \
+  -DGGML_CPU_KLEIDIAI=ON \
+  -DCMAKE_C_FLAGS="-O3" \
+  -DCMAKE_CXX_FLAGS="-O3" \
   ${EXTRA_CMAKE_ARGS[@]+"${EXTRA_CMAKE_ARGS[@]}"}
 
 echo "==== building"
@@ -110,21 +116,24 @@ cmake --build "$BUILD_DIR" --parallel
 cmake --install "$BUILD_DIR"
 
 # Collect runtime .so files. cmake --install drops them under
-# $INSTALL_DIR/lib/. Filter to the runtime set we ship.
+# $INSTALL_DIR/lib/, except the per-feature CPU backend variants
+# (libggml-cpu-*.so), which with GGML_BACKEND_DL install to
+# $INSTALL_DIR/bin/. Ship them all: the runtime picks the best variant at
+# load time.
 RUNTIME_SOS=()
-for so in libllama.so libggml.so libggml-base.so libggml-cpu.so libmtmd.so; do
-  if [[ -f "$INSTALL_DIR/lib/$so" ]]; then
-    RUNTIME_SOS+=("$INSTALL_DIR/lib/$so")
-  else
-    # Some configs lay them under build/; fall back to find.
-    found="$(find "$BUILD_DIR" -name "$so" -type f 2>/dev/null | head -1)"
-    if [[ -n "$found" ]]; then
-      RUNTIME_SOS+=("$found")
-    else
-      echo "warning: $so not found, skipping" >&2
-    fi
-  fi
-done
+while IFS= read -r so; do
+  RUNTIME_SOS+=("$so")
+done < <(find "$INSTALL_DIR/lib" "$INSTALL_DIR/bin" -maxdepth 1 -type f \
+  \( -name 'libllama.so' -o -name 'libggml*.so' -o -name 'libmtmd.so' \) \
+  2>/dev/null | sort)
+if [[ ${#RUNTIME_SOS[@]} -eq 0 ]]; then
+  # Some configs lay them under build/; fall back to find.
+  while IFS= read -r so; do
+    RUNTIME_SOS+=("$so")
+  done < <(find "$BUILD_DIR" -type f \
+    \( -name 'libllama.so' -o -name 'libggml*.so' -o -name 'libmtmd.so' \) \
+    2>/dev/null | sort)
+fi
 if [[ ${#RUNTIME_SOS[@]} -eq 0 ]]; then
   echo "error: no .so files found to package" >&2
   exit 1
